@@ -4,7 +4,7 @@
   "version": "independent",
   "command": {
     "publish": {
-      "registry": "https://wombat-dressing-room.appspot.com"
+      "registry": "https://us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm/"
     }
   }
 }

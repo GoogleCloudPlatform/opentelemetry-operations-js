@@ -102,19 +102,26 @@ npm install
 
 ## Publish all packages
 
-Publish the packages with Wombot (see internal documentation). First, get
-a token:
+Publish the packages via Google's **OSS Exit Gate** (replacing Wombat Dressing
+Room). First, authenticate with Google Cloud using an account authorized as a
+builder/triggerer for `otel-operations-js/npm`:
 
 ```bash
-# Run and follow instructions to get a 24h token
-npm login --registry https://wombat-dressing-room.appspot.com
+gcloud auth login
 ```
 
-Now use lerna to publish the packages. This command will build and upload each package to
-npm.
+Preview which unpublished package versions will be staged (optional):
 
 ```bash
-npx lerna publish from-package
+bash scripts/publish-exit-gate.sh --dry-run
+```
+
+Build, stage the unpublished packages to Artifact Registry
+(`https://us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm/`), and
+upload the release manifest to GCS to trigger publication to npm:
+
+```bash
+bash scripts/publish-exit-gate.sh
 ```
 
 ## Create tags for each package

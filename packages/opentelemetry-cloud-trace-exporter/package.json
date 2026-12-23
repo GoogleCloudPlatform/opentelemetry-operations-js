@@ -37,7 +37,7 @@
   ],
   "publishConfig": {
     "access": "public",
-    "registry": "https://wombat-dressing-room.appspot.com"
+    "registry": "https://us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm/"
   },
   "devDependencies": {
     "@google-cloud/ops-js-scripts": "^1.0.0",
