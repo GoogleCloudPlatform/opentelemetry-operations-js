@@ -35,8 +35,7 @@
     "README.md"
   ],
   "publishConfig": {
-    "access": "public",
-    "registry": "https://us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm/"
+    "access": "public"
   },
   "config": {
     "snap-shot-it": {
