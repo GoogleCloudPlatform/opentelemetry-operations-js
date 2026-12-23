@@ -101,21 +101,47 @@ fi
 echo "Compiling packages..."
 npm run compile
 
-echo "Cleaning up stale releases from staging repo (${AR_REPO})..."
-stale_packages="$(gcloud artifacts packages list \
+echo "Cleaning up prior staged versions in staging repo (${AR_REPO})..."
+existing_packages_json="$(gcloud artifacts packages list \
   --project="${AR_PROJECT}" \
   --location="${AR_LOCATION}" \
   --repository="${AR_REPO}" \
-  --format="value(name)" 2>/dev/null || true)"
-while IFS= read -r pkg; do
-  [[ -n "${pkg}" ]] || continue
-  echo "Deleting stale staged package: ${pkg}..."
-  gcloud artifacts packages delete "${pkg}" \
-    --project="${AR_PROJECT}" \
-    --location="${AR_LOCATION}" \
-    --repository="${AR_REPO}" \
-    --quiet
-done <<< "${stale_packages}"
+  --format=json)"
+for i in "${!to_publish_names[@]}"; do
+  pkg_name="${to_publish_names[$i]}"
+  pkg_version="${to_publish_versions[$i]}"
+  existing_pkg="$(jq -r --arg pkg "${pkg_name}" \
+    '.[] | select(
+      .name == $pkg
+      or (.name | endswith("/packages/" + $pkg))
+      or (.name | endswith("/packages/" + ($pkg | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+      or (.name | endswith("/packages/" + ($pkg | @uri)))
+    ) | .name' <<< "${existing_packages_json}")"
+  if [[ -n "${existing_pkg}" ]]; then
+    existing_ver="$(gcloud artifacts versions list \
+      --project="${AR_PROJECT}" \
+      --location="${AR_LOCATION}" \
+      --repository="${AR_REPO}" \
+      --package="${pkg_name}" \
+      --format=json | jq -r --arg ver "${pkg_version}" \
+        '.[] | select(
+          .name == $ver
+          or (.name | endswith("/versions/" + $ver))
+          or (.name | endswith("/versions/" + ($ver | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+          or (.name | endswith("/versions/" + ($ver | @uri)))
+        ) | .name')"
+    if [[ -n "${existing_ver}" ]]; then
+      echo "Deleting prior staged version ${pkg_name}@${pkg_version}..."
+      gcloud artifacts versions delete "${pkg_version}" \
+        --project="${AR_PROJECT}" \
+        --location="${AR_LOCATION}" \
+        --repository="${AR_REPO}" \
+        --package="${pkg_name}" \
+        --delete-tags \
+        --quiet
+    fi
+  fi
+done
 
 pack_dir="${work_dir}/tarballs"
 mkdir -p "${pack_dir}"
