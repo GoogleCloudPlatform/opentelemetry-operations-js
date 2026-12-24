@@ -102,19 +102,43 @@ npm install
 
 ## Publish all packages
 
-Publish the packages with Wombot (see internal documentation). First, get
-a token:
+Publish the packages via Google's **OSS Exit Gate** (replacing Wombat Dressing
+Room).
+
+### Option 1: GitHub Actions with OIDC (recommended)
+
+Trigger the **Release npm packages** workflow (`.github/workflows/release.yml`)
+from the **Actions** tab on `main` (`workflow_dispatch`). The workflow
+authenticates to OSS Exit Gate using GitHub Actions OIDC (Workload Identity
+Federation) — no local `gcloud auth login` or stored npm tokens are required.
+
+1. Run once with `dry_run: true` (the default) to verify package detection,
+   compilation, tests, and tarball packing.
+2. Re-run with `dry_run: false` and the target `npm_tag` (`latest`, `next`, or
+   `beta`) to stage the unpublished packages to Artifact Registry and trigger
+   publication to npm via OSS Exit Gate.
+
+### Option 2: Manual local release
+
+Alternatively, you can publish from a local checkout using an account
+authorized as a builder/triggerer for `otel-operations-js/npm`:
 
 ```bash
-# Run and follow instructions to get a 24h token
-npm login --registry https://wombat-dressing-room.appspot.com
+gcloud auth login
 ```
 
-Now use lerna to publish the packages. This command will build and upload each package to
-npm.
+Preview which unpublished package versions will be staged (optional):
 
 ```bash
-npx lerna publish from-package
+bash scripts/publish-exit-gate.sh --dry-run
+```
+
+Build, stage the unpublished packages to Artifact Registry
+(`https://us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm/`), and
+upload the release manifest to GCS to trigger publication to npm:
+
+```bash
+bash scripts/publish-exit-gate.sh
 ```
 
 ## Create tags for each package
