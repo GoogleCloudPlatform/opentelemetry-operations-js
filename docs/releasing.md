@@ -103,8 +103,25 @@ npm install
 ## Publish all packages
 
 Publish the packages via Google's **OSS Exit Gate** (replacing Wombat Dressing
-Room). First, authenticate with Google Cloud using an account authorized as a
-builder/triggerer for `otel-operations-js/npm`:
+Room).
+
+### Option 1: GitHub Actions with OIDC (recommended)
+
+Trigger the **Release npm packages** workflow (`.github/workflows/release.yml`)
+from the **Actions** tab on `main` (`workflow_dispatch`). The workflow
+authenticates to OSS Exit Gate using GitHub Actions OIDC (Workload Identity
+Federation) — no local `gcloud auth login` or stored npm tokens are required.
+
+1. Run once with `dry_run: true` (the default) to verify package detection,
+   compilation, tests, and tarball packing.
+2. Re-run with `dry_run: false` and the target `npm_tag` (`latest`, `next`, or
+   `beta`) to stage the unpublished packages to Artifact Registry and trigger
+   publication to npm via OSS Exit Gate.
+
+### Option 2: Manual local release
+
+Alternatively, you can publish from a local checkout using an account
+authorized as a builder/triggerer for `otel-operations-js/npm`:
 
 ```bash
 gcloud auth login

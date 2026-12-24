@@ -17,6 +17,7 @@ set -euo pipefail
 umask 077
 
 DRY_RUN="false"
+SKIP_COMPILE="false"
 NPM_TAG="latest"
 
 while [[ $# -gt 0 ]]; do
@@ -25,12 +26,16 @@ while [[ $# -gt 0 ]]; do
       DRY_RUN="true"
       shift
       ;;
+    --skip-compile)
+      SKIP_COMPILE="true"
+      shift
+      ;;
     --tag)
       NPM_TAG="$2"
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--dry-run] [--tag <npm-dist-tag>]"
+      echo "Usage: $0 [--dry-run] [--skip-compile] [--tag <npm-dist-tag>]"
       exit 0
       ;;
     *)
@@ -39,6 +44,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ ! "${NPM_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+  echo "ERROR: Invalid npm dist-tag: ${NPM_TAG}" >&2
+  exit 1
+fi
 
 AR_PROJECT="oss-exit-gate-prod"
 AR_LOCATION="us"
@@ -73,15 +83,27 @@ for pkg_dir in "${PACKAGE_DIRS[@]}"; do
   pkg_version="$(jq -er '.version' "${pkg_json}")"
   encoded_pkg="${pkg_name//\//%2F}"
 
-  if curl -fsSL -H 'Accept: application/vnd.npm.install-v1+json' \
-    "https://registry.npmjs.org/${encoded_pkg}" \
-    | jq -e --arg ver "${pkg_version}" '.versions[$ver] != null' >/dev/null 2>&1; then
-    echo "Skipping ${pkg_name}@${pkg_version} (already published on registry.npmjs.org)."
-  else
-    echo "Queued ${pkg_name}@${pkg_version} for publication."
+  meta_file="${work_dir}/npm-meta.json"
+  http_code="$(curl -sS -o "${meta_file}" -w '%{http_code}' \
+    -H 'Accept: application/vnd.npm.install-v1+json' \
+    "https://registry.npmjs.org/${encoded_pkg}")"
+  if [[ "${http_code}" == "200" ]]; then
+    if jq -e --arg ver "${pkg_version}" '.versions[$ver] != null' "${meta_file}" >/dev/null; then
+      echo "Skipping ${pkg_name}@${pkg_version} (already published on registry.npmjs.org)."
+    else
+      echo "Queued ${pkg_name}@${pkg_version} for publication."
+      to_publish_dirs+=("${pkg_dir}")
+      to_publish_names+=("${pkg_name}")
+      to_publish_versions+=("${pkg_version}")
+    fi
+  elif [[ "${http_code}" == "404" ]]; then
+    echo "Queued ${pkg_name}@${pkg_version} for initial publication (not yet on registry.npmjs.org)."
     to_publish_dirs+=("${pkg_dir}")
     to_publish_names+=("${pkg_name}")
     to_publish_versions+=("${pkg_version}")
+  else
+    echo "ERROR: Failed to query registry.npmjs.org for ${pkg_name} (HTTP ${http_code})." >&2
+    exit 1
   fi
 done
 
@@ -98,8 +120,10 @@ if [[ "${DRY_RUN}" == "true" ]]; then
   exit 0
 fi
 
-echo "Compiling packages..."
-npm run compile
+if [[ "${SKIP_COMPILE}" != "true" ]]; then
+  echo "Compiling packages..."
+  npm run compile
+fi
 
 echo "Cleaning up prior staged versions in staging repo (${AR_REPO})..."
 existing_packages_json="$(gcloud artifacts packages list \
@@ -161,7 +185,17 @@ for i in "${!to_publish_dirs[@]}"; do
     echo "ERROR: Expected 1 tarball for ${pkg_name}, found ${#found[@]}" >&2
     exit 1
   fi
-  tarball_paths+=("${found[0]}")
+  tarball="${found[0]}"
+  tar_entries="$(tar -tzf "${tarball}")"
+  if ! printf '%s\n' "${tar_entries}" | grep -q '^package/build/src/'; then
+    echo "ERROR: Expected compiled files under package/build/src/ in tarball: ${tarball}" >&2
+    exit 1
+  fi
+  if printf '%s\n' "${tar_entries}" | grep -Eq '(^|/)(gha-creds-[^/]*\.json|\.npmrc|manifest\.json)$'; then
+    echo "ERROR: Refusing to publish tarball containing credentials or manifest metadata: ${tarball}" >&2
+    exit 1
+  fi
+  tarball_paths+=("${tarball}")
 done
 
 ACCESS_TOKEN="$(gcloud auth print-access-token)"

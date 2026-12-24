@@ -1,0 +1,313 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release npm packages
+
+permissions: {}
+
+concurrency:
+  group: release-npm-${{ github.ref }}
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build, test, and pack without publishing to OSS Exit Gate
+        type: boolean
+        default: true
+        required: true
+      npm_tag:
+        description: npm distribution tag
+        type: choice
+        default: latest
+        required: true
+        options:
+          - latest
+          - next
+          - beta
+
+jobs:
+  publish:
+    name: Build, test, and publish via OSS Exit Gate (OIDC)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Detect unpublished workspace packages
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACKAGE_DIRS=(
+            "packages/opentelemetry-cloud-monitoring-exporter"
+            "packages/opentelemetry-cloud-trace-exporter"
+            "packages/opentelemetry-cloud-trace-propagator"
+            "packages/opentelemetry-resource-util"
+          )
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/detect-npm.XXXXXX")"
+          trap 'rm -rf "${work_dir}"' EXIT
+
+          queued="[]"
+          for pkg_dir in "${PACKAGE_DIRS[@]}"; do
+            pkg_json="${pkg_dir}/package.json"
+            pkg_name="$(jq -er '.name' "${pkg_json}")"
+            pkg_version="$(jq -er '.version' "${pkg_json}")"
+            encoded_pkg="${pkg_name//\//%2F}"
+            meta_file="${work_dir}/meta.json"
+            http_code="$(curl -sS -o "${meta_file}" -w '%{http_code}' \
+              -H 'Accept: application/vnd.npm.install-v1+json' \
+              "https://registry.npmjs.org/${encoded_pkg}")"
+            if [[ "${http_code}" == "200" ]]; then
+              if jq -e --arg ver "${pkg_version}" '.versions[$ver] != null' "${meta_file}" >/dev/null; then
+                echo "Skipping ${pkg_name}@${pkg_version} (already published on registry.npmjs.org)."
+              else
+                echo "Queued ${pkg_name}@${pkg_version} for publication."
+                queued="$(jq -c --arg dir "${pkg_dir}" --arg name "${pkg_name}" --arg ver "${pkg_version}" \
+                  '. + [{dir: $dir, name: $name, version: $ver}]' <<< "${queued}")"
+              fi
+            elif [[ "${http_code}" == "404" ]]; then
+              echo "Queued ${pkg_name}@${pkg_version} for initial publication."
+              queued="$(jq -c --arg dir "${pkg_dir}" --arg name "${pkg_name}" --arg ver "${pkg_version}" \
+                '. + [{dir: $dir, name: $name, version: $ver}]' <<< "${queued}")"
+            else
+              echo "::error::Failed to query registry.npmjs.org for ${pkg_name} (HTTP ${http_code})."
+              exit 1
+            fi
+          done
+
+          count="$(jq 'length' <<< "${queued}")"
+          if [[ "${count}" -gt 0 ]]; then
+            echo "has_packages=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "has_packages=false" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "packages_json=${queued}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install, compile, test, and pack tarballs before cloud authentication
+        if: steps.detect.outputs.has_packages == 'true' || inputs.dry_run == true
+        shell: bash
+        env:
+          PACKAGES_JSON: ${{ steps.detect.outputs.packages_json }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          npm install
+          npm run compile
+          npm test
+
+          pack_root="${RUNNER_TEMP}/exit-gate-tarballs"
+          rm -rf "${pack_root}"
+          mkdir -p "${pack_root}"
+
+          count="$(jq 'length' <<< "${PACKAGES_JSON}")"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "All workspace packages are already published on registry.npmjs.org; nothing to pack."
+            exit 0
+          fi
+
+          for ((i = 0; i < count; i++)); do
+            pkg_dir="$(jq -er ".[${i}].dir" <<< "${PACKAGES_JSON}")"
+            pkg_name="$(jq -er ".[${i}].name" <<< "${PACKAGES_JSON}")"
+            pkg_version="$(jq -er ".[${i}].version" <<< "${PACKAGES_JSON}")"
+            sub_dir="${pack_root}/pkg-${i}"
+            mkdir -p "${sub_dir}"
+            (
+              cd "${pkg_dir}"
+              npm pack --pack-destination "${sub_dir}" >/dev/null
+            )
+            shopt -s nullglob
+            found=("${sub_dir}"/*.tgz)
+            if [[ "${#found[@]}" -ne 1 ]]; then
+              echo "::error::Expected 1 tarball for ${pkg_name}, found ${#found[@]}"
+              exit 1
+            fi
+            tarball="${found[0]}"
+            tar_entries="$(tar -tzf "${tarball}")"
+            if ! printf '%s\n' "${tar_entries}" | grep -q '^package/build/src/'; then
+              echo "::error::Expected compiled files under package/build/src/ in tarball: ${tarball}"
+              exit 1
+            fi
+            if printf '%s\n' "${tar_entries}" | grep -Eq '(^|/)(gha-creds-[^/]*\.json|\.npmrc|manifest\.json)$'; then
+              echo "::error::Refusing to publish tarball containing credentials or manifest metadata: ${tarball}"
+              exit 1
+            fi
+            echo "Verified tarball for ${pkg_name}@${pkg_version}: ${tarball}"
+          done
+
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "Dry run complete; skipping cloud authentication and publishing."
+          fi
+
+      - name: Authenticate to Google Cloud (OSS Exit Gate via OIDC)
+        if: inputs.dry_run == false && steps.detect.outputs.has_packages == 'true'
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: 'projects/305452601764/locations/global/workloadIdentityPools/builders/providers/github'
+
+      - name: Set up Cloud SDK
+        if: inputs.dry_run == false && steps.detect.outputs.has_packages == 'true'
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Clean up prior staged versions from staging repo
+        if: inputs.dry_run == false && steps.detect.outputs.has_packages == 'true'
+        shell: bash
+        env:
+          PACKAGES_JSON: ${{ steps.detect.outputs.packages_json }}
+        run: |
+          set -euo pipefail
+          AR_PROJECT="oss-exit-gate-prod"
+          AR_LOCATION="us"
+          AR_REPO="otel-operations-js--npm"
+
+          existing_packages_json="$(gcloud artifacts packages list \
+            --project="${AR_PROJECT}" \
+            --location="${AR_LOCATION}" \
+            --repository="${AR_REPO}" \
+            --format=json)"
+
+          count="$(jq 'length' <<< "${PACKAGES_JSON}")"
+          for ((i = 0; i < count; i++)); do
+            pkg_name="$(jq -er ".[${i}].name" <<< "${PACKAGES_JSON}")"
+            pkg_version="$(jq -er ".[${i}].version" <<< "${PACKAGES_JSON}")"
+            existing_pkg="$(jq -r --arg pkg "${pkg_name}" \
+              '.[] | select(
+                .name == $pkg
+                or (.name | endswith("/packages/" + $pkg))
+                or (.name | endswith("/packages/" + ($pkg | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                or (.name | endswith("/packages/" + ($pkg | @uri)))
+              ) | .name' <<< "${existing_packages_json}")"
+            if [[ -n "${existing_pkg}" ]]; then
+              existing_ver="$(gcloud artifacts versions list \
+                --project="${AR_PROJECT}" \
+                --location="${AR_LOCATION}" \
+                --repository="${AR_REPO}" \
+                --package="${pkg_name}" \
+                --format=json | jq -r --arg ver "${pkg_version}" \
+                  '.[] | select(
+                    .name == $ver
+                    or (.name | endswith("/versions/" + $ver))
+                    or (.name | endswith("/versions/" + ($ver | gsub("/"; "%2F") | gsub("\\+"; "%2B") | gsub("\\^"; "%5E"))))
+                    or (.name | endswith("/versions/" + ($ver | @uri)))
+                  ) | .name')"
+              if [[ -n "${existing_ver}" ]]; then
+                echo "Deleting prior staged version ${pkg_name}@${pkg_version}..."
+                gcloud artifacts versions delete "${pkg_version}" \
+                  --project="${AR_PROJECT}" \
+                  --location="${AR_LOCATION}" \
+                  --repository="${AR_REPO}" \
+                  --package="${pkg_name}" \
+                  --delete-tags \
+                  --quiet
+              fi
+            fi
+          done
+
+      - name: Stage tarballs to Artifact Registry and trigger OSS Exit Gate
+        if: inputs.dry_run == false && steps.detect.outputs.has_packages == 'true'
+        shell: bash
+        env:
+          PACKAGES_JSON: ${{ steps.detect.outputs.packages_json }}
+          NPM_TAG: ${{ inputs.npm_tag }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          REGISTRY_HOST="us-npm.pkg.dev/oss-exit-gate-prod/otel-operations-js--npm"
+          REGISTRY_URL="https://${REGISTRY_HOST}/"
+          MANIFEST_BUCKET="gs://oss-exit-gate-prod-projects-bucket/otel-operations-js/npm/manifests"
+
+          work_dir="$(mktemp -d "${RUNNER_TEMP}/otel-ops-js-stage.XXXXXX")"
+          cleanup() {
+            rm -rf "${work_dir}"
+          }
+          trap cleanup EXIT
+
+          ACCESS_TOKEN="$(gcloud auth print-access-token)"
+          if [[ -z "${ACCESS_TOKEN}" ]]; then
+            echo "::error::Failed to obtain OAuth access token from gcloud."
+            exit 1
+          fi
+          echo "::add-mask::${ACCESS_TOKEN}"
+
+          npmrc_path="${work_dir}/.npmrc"
+          {
+            printf 'registry=%s\n' "${REGISTRY_URL}"
+            printf '@google-cloud:registry=%s\n' "${REGISTRY_URL}"
+            printf '//%s/:always-auth=true\n' "${REGISTRY_HOST}"
+            printf '//%s/:_authToken=%s\n' "${REGISTRY_HOST}" "${ACCESS_TOKEN}"
+          } > "${npmrc_path}"
+
+          pack_root="${RUNNER_TEMP}/exit-gate-tarballs"
+          manifest_pkgs="[]"
+          count="$(jq 'length' <<< "${PACKAGES_JSON}")"
+          for ((i = 0; i < count; i++)); do
+            pkg_name="$(jq -er ".[${i}].name" <<< "${PACKAGES_JSON}")"
+            pkg_version="$(jq -er ".[${i}].version" <<< "${PACKAGES_JSON}")"
+            shopt -s nullglob
+            found=("${pack_root}/pkg-${i}"/*.tgz)
+            if [[ "${#found[@]}" -ne 1 ]]; then
+              echo "::error::Expected 1 pre-packed tarball for ${pkg_name}, found ${#found[@]}"
+              exit 1
+            fi
+            echo "Staging ${pkg_name}@${pkg_version} to ${REGISTRY_URL}..."
+            (
+              cd "${work_dir}"
+              NPM_CONFIG_USERCONFIG="${npmrc_path}" npm publish "${found[0]}" \
+                --ignore-scripts \
+                --tag "${NPM_TAG}" \
+                --access public \
+                --provenance=false \
+                --registry="${REGISTRY_URL}"
+            )
+            short_name="${pkg_name#@google-cloud/}"
+            manifest_pkgs="$(jq --arg name "${short_name}" --arg ver "${pkg_version}" \
+              '. + [{name: $name, version: $ver}]' <<< "${manifest_pkgs}")"
+          done
+
+          manifest_path="${work_dir}/manifest.json"
+          jq -n \
+            --argjson pkgs "${manifest_pkgs}" \
+            --arg tag "${NPM_TAG}" \
+            '{
+              publish_all: false,
+              publishing_groups: [
+                {
+                  namespace: "@google-cloud",
+                  packages: $pkgs
+                }
+              ],
+              registry_config: {
+                npm: {
+                  tags: [$tag]
+                }
+              }
+            }' > "${manifest_path}"
+
+          manifest_uri="${MANIFEST_BUCKET}/manifest-${RUN_ID}-${RUN_ATTEMPT}.json"
+          gcloud storage cp --if-generation-match=0 "${manifest_path}" "${manifest_uri}"
+          echo "Uploaded OSS Exit Gate manifest (tag: ${NPM_TAG}): ${manifest_uri}"
